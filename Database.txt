@@ -1,0 +1,202 @@
+-- =============================================================
+-- 1. ОЧИСТКА (Удаление старых таблиц, если они есть)
+-- =============================================================
+DROP TABLE IF EXISTS sanitary_checks CASCADE;
+DROP TABLE IF EXISTS stored_goods CASCADE;
+DROP TABLE IF EXISTS warehouse_rentals CASCADE;
+DROP TABLE IF EXISTS equipment_rentals CASCADE;
+DROP TABLE IF EXISTS equipment CASCADE;
+DROP TABLE IF EXISTS spot_rentals CASCADE;
+DROP TABLE IF EXISTS trading_spots CASCADE;
+DROP TABLE IF EXISTS tenants CASCADE;
+DROP TABLE IF EXISTS employees CASCADE;
+DROP TABLE IF EXISTS positions CASCADE;
+
+-- =============================================================
+-- 2. СОЗДАНИЕ СТРУКТУРЫ (Таблицы)
+-- =============================================================
+
+-- 2.1 Должности
+CREATE TABLE positions (
+    id SERIAL PRIMARY KEY,
+    title VARCHAR(100) NOT NULL,
+    salary DECIMAL(10, 2) NOT NULL DEFAULT 0
+);
+
+-- 2.2 Сотрудники
+CREATE TABLE employees (
+    id SERIAL PRIMARY KEY,
+    full_name VARCHAR(150) NOT NULL,
+    passport_data VARCHAR(50),
+    position_id INT REFERENCES positions(id) ON DELETE SET NULL
+);
+
+-- 2.3 Арендаторы
+CREATE TABLE tenants (
+    id SERIAL PRIMARY KEY,
+    company_name VARCHAR(150) NOT NULL, -- Название фирмы или ФИО
+    contact_info VARCHAR(200) -- Телефон, адрес
+);
+
+-- 2.4 Торговые места
+CREATE TABLE trading_spots (
+    id SERIAL PRIMARY KEY,
+    spot_number VARCHAR(20) NOT NULL UNIQUE, -- Например, "A-101"
+    area DECIMAL(5, 2) NOT NULL, -- Площадь в кв.м.
+    description TEXT -- Примечание (угловое, у входа и т.д.)
+);
+
+-- 2.5 Журнал аренды торговых мест
+CREATE TABLE spot_rentals (
+    id SERIAL PRIMARY KEY,
+    tenant_id INT REFERENCES tenants(id) ON DELETE CASCADE,
+    spot_id INT REFERENCES trading_spots(id) ON DELETE CASCADE,
+    start_date DATE NOT NULL,
+    end_date DATE NOT NULL,
+    rent_price DECIMAL(10, 2) NOT NULL,
+    CONSTRAINT chk_dates CHECK (end_date >= start_date)
+);
+
+-- 2.6 Оборудование (С поддержкой фото)
+CREATE TABLE equipment (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(100) NOT NULL,
+    serial_number VARCHAR(50),
+    photo BYTEA, -- Поле для картинки
+    condition_status VARCHAR(50) DEFAULT 'Исправно'
+);
+
+-- 2.7 Аренда оборудования
+CREATE TABLE equipment_rentals (
+    id SERIAL PRIMARY KEY,
+    tenant_id INT REFERENCES tenants(id) ON DELETE CASCADE,
+    equipment_id INT REFERENCES equipment(id) ON DELETE CASCADE,
+    issue_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    return_date DATE,
+    CONSTRAINT chk_equip_dates CHECK (return_date >= issue_date)
+);
+
+-- 2.8 Аренда склада
+CREATE TABLE warehouse_rentals (
+    id SERIAL PRIMARY KEY,
+    tenant_id INT REFERENCES tenants(id) ON DELETE CASCADE,
+    start_date DATE NOT NULL,
+    end_date DATE NOT NULL
+);
+
+-- 2.9 Товары на складе
+CREATE TABLE stored_goods (
+    id SERIAL PRIMARY KEY,
+    warehouse_rental_id INT REFERENCES warehouse_rentals(id) ON DELETE CASCADE,
+    name VARCHAR(150) NOT NULL,
+    is_perishable BOOLEAN DEFAULT FALSE, -- Скоропортящийся (Да/Нет)
+    has_license BOOLEAN DEFAULT FALSE
+);
+
+-- 2.10 Санконтроль (С двумя сотрудниками)
+CREATE TABLE sanitary_checks (
+    id SERIAL PRIMARY KEY,
+    goods_id INT REFERENCES stored_goods(id) ON DELETE CASCADE,
+    inspector_id INT REFERENCES employees(id) ON DELETE SET NULL, -- Кто проверял
+    responsible_id INT REFERENCES employees(id) ON DELETE SET NULL, -- Кого проверяли
+    check_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    result VARCHAR(50) NOT NULL, -- "Прошел", "Не прошел", "Изъято"
+    comments TEXT
+);
+
+-- =============================================================
+-- 3. БИЗНЕС-ЛОГИКА (Триггеры)
+-- =============================================================
+
+-- Функция: Проверка пересечения дат аренды места
+CREATE OR REPLACE FUNCTION check_spot_overlap()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM spot_rentals
+        WHERE spot_id = NEW.spot_id
+          AND id <> NEW.id -- Исключаем саму запись при обновлении
+          AND (
+              (NEW.start_date BETWEEN start_date AND end_date) OR
+              (NEW.end_date BETWEEN start_date AND end_date) OR
+              (start_date BETWEEN NEW.start_date AND NEW.end_date)
+          )
+    ) THEN
+        RAISE EXCEPTION 'Ошибка: Торговое место занято в указанный период!';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Триггер
+CREATE TRIGGER trg_check_spot_overlap
+BEFORE INSERT OR UPDATE ON spot_rentals
+FOR EACH ROW
+EXECUTE FUNCTION check_spot_overlap();
+
+-- =============================================================
+-- 4. ЗАПОЛНЕНИЕ ДАННЫМИ (SEED DATA)
+-- =============================================================
+
+-- Должности
+INSERT INTO positions (title, salary) VALUES
+('Администратор', 45000.00),
+('Санитарный врач', 55000.00), -- ID 2 (Важно для кода C#)
+('Охранник', 30000.00),
+('Менеджер', 40000.00);
+
+-- Сотрудники
+INSERT INTO employees (full_name, passport_data, position_id) VALUES
+('Иванов Иван Иванович', '1234 567890', 1),
+('Петрова Анна Сергеевна', '2345 678901', 2), -- Врач
+('Сидоров Петр Петрович', '3456 789012', 3),
+('Смирнов Алексей Дмитриевич', '5678 901234', 4);
+
+-- Арендаторы
+INSERT INTO tenants (company_name, contact_info) VALUES
+('ИП "Фруктовый Рай"', '+7(900)111-22-33'),
+('ООО "Мясной Двор"', '+7(900)222-33-44'),
+('ИП Смирнова А.А.', '+7(900)333-44-55'),
+('Фермерское хоз-во "Заря"', '+7(900)555-66-77');
+
+-- Торговые места
+INSERT INTO trading_spots (spot_number, area, description) VALUES
+('A-01', 15.5, 'Центральный вход'),
+('A-02', 15.5, 'Рядом с администрацией'),
+('B-01', 20.0, 'Мясной ряд'),
+('C-01', 10.0, 'Овощной ряд');
+
+-- Аренда мест (Триггер не сработает, так как даты не пересекаются)
+INSERT INTO spot_rentals (tenant_id, spot_id, start_date, end_date, rent_price) VALUES
+(1, 4, '2025-09-01', '2025-09-30', 15000),
+(2, 3, '2025-09-01', '2025-12-31', 40000),
+(3, 1, '2025-10-01', '2025-10-31', 25000);
+
+-- Оборудование (Фото пока NULL, загрузишь через приложение)
+INSERT INTO equipment (name, serial_number, condition_status) VALUES
+('Холодильная витрина Arctic', 'SN-1001', 'Исправно'),
+('Весы электронные CAS', 'SN-2002', 'Исправно'),
+('Морозильный ларь', 'SN-3003', 'Требует ремонта'),
+('Стеллаж металлический', 'SN-4004', 'Новый');
+
+-- Аренда склада
+INSERT INTO warehouse_rentals (tenant_id, start_date, end_date) VALUES
+(2, '2025-09-01', '2025-12-31'), -- Мясной двор
+(1, '2025-09-01', '2025-09-30'); -- Фруктовый рай
+
+-- Товары
+INSERT INTO stored_goods (warehouse_rental_id, name, is_perishable, has_license) VALUES
+(1, 'Свинина охлажденная', TRUE, FALSE),
+(1, 'Говядина', TRUE, FALSE),
+(2, 'Яблоки сезонные', TRUE, FALSE),
+(2, 'Виноград', TRUE, FALSE);
+
+-- Санконтроль
+INSERT INTO sanitary_checks (goods_id, inspector_id, responsible_id, check_date, result, comments) VALUES
+(1, 2, 4, '2025-09-02', 'Прошел', 'Температура в норме'),
+(3, 2, 1, '2025-09-05', 'Прошел', 'Нитратов нет'),
+(2, 2, 4, '2025-09-10', 'Не прошел', 'Нарушение маркировки'),
+(4, 2, 1, '2025-09-12', 'Изъято', 'Товар испорчен');
+
+-- Уведомление об успешном создании
+SELECT 'База данных успешно развернута!' as status;
